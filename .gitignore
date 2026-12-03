@@ -1,0 +1,10 @@
+# Arquivos temporários do Office (criados enquanto o arquivo está aberto)
+~$*
+
+# Sobras da renderização do R Markdown / LaTeX
+*.log
+*.aux
+*.knit.md
+*_files/
+.Rhistory
+.RData
