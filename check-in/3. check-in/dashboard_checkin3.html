@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Painel ATUS 2025 · Grupo 5</title>
+<style>
+  :root {
+    --bg: #f4f7f7; --card: #ffffff; --ink: #1b2a2f; --muted: #5f7a80;
+    --navy: #0f4c5c; --teal: #2a9d8f; --orange: #e36414; --grid: #e2eaeb;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 Calibri, "Segoe UI", Arial, sans-serif; }
+  header { background: var(--navy); color: #fff; padding: 22px 32px; }
+  header h1 { margin: 0; font: 700 28px Cambria, Georgia, serif; }
+  header p { margin: 4px 0 0; color: #9fc5c9; }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }
+  h2 { font: 700 20px Cambria, Georgia, serif; color: var(--navy); margin: 28px 0 12px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }
+  .kpi { background: var(--card); border-radius: 12px; padding: 16px 18px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .kpi .v { font: 700 30px Cambria, Georgia, serif; color: var(--teal); }
+  .kpi .v.o { color: var(--orange); }
+  .kpi .l { color: var(--muted); font-size: 13.5px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border-radius: 12px; padding: 18px 20px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .card h3 { margin: 0 0 4px; font-size: 17px; color: var(--navy); }
+  .card .sub { margin: 0 0 14px; color: var(--muted); font-size: 13.5px; }
+  .row { display: grid; grid-template-columns: 210px 1fr; align-items: center; gap: 10px; margin: 7px 0; }
+  .row .lab { font-size: 14px; text-align: right; }
+  .track { position: relative; height: 24px; }
+  .axis { position: absolute; top: -4px; bottom: -4px; width: 1px; background: #9aaeb2; }
+  .bar { position: absolute; top: 0; height: 24px; border-radius: 4px; }
+  .val { position: absolute; top: 2px; font-size: 13.5px; font-weight: 700; white-space: nowrap; }
+  .legend { display: flex; gap: 16px; font-size: 13px; color: var(--muted); margin-top: 10px; flex-wrap: wrap; }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { padding: 7px 8px; border-bottom: 1px solid var(--grid); text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  .toggle { display: inline-flex; border: 1px solid var(--navy); border-radius: 8px; overflow: hidden; margin-bottom: 12px; }
+  .toggle button { border: 0; background: #fff; color: var(--navy); padding: 6px 14px; font: inherit; cursor: pointer; }
+  .toggle button.on { background: var(--navy); color: #fff; }
+  .cm { display: grid; grid-template-columns: 110px 1fr 1fr; gap: 6px; text-align: center; }
+  .cm div { padding: 10px; border-radius: 8px; }
+  .cm .h { color: var(--muted); font-size: 13px; padding: 4px; }
+  .cm .ok { background: #d8efeb; font-weight: 700; }
+  .cm .bad { background: #fbe3d4; font-weight: 700; }
+  .note { font-size: 13px; color: var(--muted); margin-top: 10px; }
+  @media (max-width: 520px) { .grid { grid-template-columns: 1fr; } .row { grid-template-columns: 120px 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Painel ATUS 2025 · Grupo 5</h1>
+  <p>Como os americanos usam o tempo: lazer e trabalho em casa · Check-in #3 (regressão linear e logística)</p>
+</header>
+<main>
+
+<h2>Indicadores principais</h2>
+<div class="kpis" id="kpis"></div>
+
+<h2>Variáveis principais</h2>
+<div class="grid">
+  <div class="card">
+    <h3>Lazer médio por dia e situação no trabalho</h3>
+    <p class="sub">Minutos de lazer por dia (média, base de treino, sem pesos)</p>
+    <div id="lazerGrupo"></div>
+    <div class="legend"><span><span class="sw" style="background:var(--teal)"></span>Dia útil</span><span><span class="sw" style="background:var(--orange)"></span>Fim de semana</span></div>
+  </div>
+  <div class="card">
+    <h3>Distribuição do tempo de lazer</h3>
+    <p class="sub">Quantis de minutos de lazer por dia (6.146 pessoas)</p>
+    <div id="quantis"></div>
+    <p class="note">Metade das pessoas tem até 300 min (5 h) de lazer; só 4,1% têm zero.</p>
+  </div>
+  <div class="card">
+    <h3>Quem trabalhou em casa x fora (dia útil)</h3>
+    <p class="sub">Entre quem trabalhou no dia do diário; comparação simples, sem controles</p>
+    <table>
+      <tr><th>Indicador</th><th>Fora</th><th>Em casa</th></tr>
+      <tr><td>Pessoas</td><td>885</td><td>491</td></tr>
+      <tr><td>Lazer (mediana)</td><td>150 min</td><td>150 min</td></tr>
+      <tr><td>Trabalho (mediana)</td><td>485 min</td><td>480 min</td></tr>
+      <tr><td>Deslocamento (média)</td><td>44 min</td><td>14 min</td></tr>
+    </table>
+    <p class="note">Em dia útil, o lazer é igual; quem trabalha em casa economiza cerca de 30 min de deslocamento.</p>
+  </div>
+  <div class="card">
+    <h3>Trabalhou em casa no dia?</h3>
+    <p class="sub">Entre as 1.894 pessoas que trabalharam no dia do diário</p>
+    <div id="wfhShare"></div>
+    <p class="note">Fins de semana: 49% de quem trabalhou o fez em casa; dias úteis: 36%.</p>
+  </div>
+</div>
+
+<h2>Modelo 1 · Regressão linear: o que soma ou tira lazer</h2>
+<div class="grid">
+  <div class="card">
+    <h3>Diferença em minutos de lazer por dia</h3>
+    <p class="sub">Comparando pessoas iguais em todo o resto (modelo ampliado)</p>
+    <div id="coefLin"></div>
+    <div class="legend"><span><span class="sw" style="background:var(--teal)"></span>Mais lazer</span><span><span class="sw" style="background:var(--orange)"></span>Menos lazer</span></div>
+  </div>
+  <div class="card">
+    <h3>Qualidade do modelo de lazer</h3>
+    <p class="sub">Erro típico em minutos (quanto menor, melhor)</p>
+    <table>
+      <tr><th>Modelo</th><th>R²</th><th>Erro no treino</th><th>Erro no teste</th></tr>
+      <tr><td>Chutar a média</td><td>0,00</td><td>220</td><td>223</td></tr>
+      <tr><td>Inicial (3 variáveis)</td><td>0,20</td><td>197</td><td>205</td></tr>
+      <tr><td>Ampliado (8 variáveis)</td><td>0,24</td><td>191</td><td>201</td></tr>
+      <tr><td><b>Final (+ interação e idade²)</b></td><td><b>0,25</b></td><td><b>190</b></td><td><b>199</b></td></tr>
+    </table>
+    <p class="note">Erro no teste parecido com o do treino: o modelo não "decorou". Explica bem os grupos, mas prevê mal cada pessoa (erro de cerca de 3 h).</p>
+  </div>
+</div>
+
+<h2>Modelo 2 · Regressão logística: quem trabalha em casa</h2>
+<div class="grid">
+  <div class="card">
+    <h3>Quantas vezes a chance de trabalhar em casa muda</h3>
+    <p class="sub">Razão de chances, comparando pessoas iguais em todo o resto (1 = não muda)</p>
+    <div id="orLog"></div>
+  </div>
+  <div class="card">
+    <h3>Desempenho no teste (470 pessoas)</h3>
+    <div class="toggle" id="tg">
+      <button data-l="0.5" class="on">Corte 50%</button><button data-l="0.35">Corte 35%</button>
+    </div>
+    <div class="cm" id="cm"></div>
+    <div id="mets" style="margin-top:14px"></div>
+    <p class="note">AUC = 0,77 (0,5 seria uma moeda; 1 seria perfeito). Chutar sempre "não" acerta 61,3%.</p>
+  </div>
+</div>
+
+</main>
+<script>
+const KPIS = [
+  ["6.146", "pessoas na base (1 dia cada)"],
+  ["333 min", "lazer médio por dia (≈ 5,5 h)"],
+  ["39%", "de quem trabalhou no dia trabalhou em casa", true],
+  ["0,25", "R² do modelo de lazer (explica 25%)"],
+  ["199 min", "erro típico no teste (vs. 223 chutando a média)"],
+  ["71,5%", "acerto do modelo de trabalho em casa", true],
+  ["0,77", "AUC do modelo de trabalho em casa", true],
+  ["83%", "de quem trabalhou em casa encontrado (corte 35%)", true],
+];
+document.getElementById("kpis").innerHTML = KPIS.map(([v, l, o]) =>
+  `<div class="kpi"><div class="v ${o ? "o" : ""}">${v}</div><div class="l">${l}</div></div>`).join("");
+
+// barras divergentes ou simples
+function bars(el, data, opt) {
+  const min = opt.min, max = opt.max, span = max - min;
+  const pos = v => ((v - min) / span) * 100;
+  const zero = pos(opt.base);
+  document.getElementById(el).innerHTML = data.map(d => {
+    const a = pos(Math.min(d.v, opt.base)), b = pos(Math.max(d.v, opt.base));
+    const neg = d.v < opt.base;
+    const color = d.c || (neg ? "var(--orange)" : "var(--teal)");
+    const label = opt.fmt(d.v);
+    const lp = neg ? `right:${100 - a + 1}%` : `left:${b + 1}%`;
+    return `<div class="row"><div class="lab">${d.l}</div><div class="track">
+      ${opt.axis ? `<div class="axis" style="left:${zero}%"></div>` : ""}
+      <div class="bar" style="left:${a}%;width:${b - a}%;background:${color}"></div>
+      <div class="val" style="${lp}">${label}</div></div></div>`;
+  }).join("");
+}
+
+bars("coefLin", [
+  { l: "Fora do mercado de trabalho", v: 126 },
+  { l: "Fim de semana", v: 100 },
+  { l: "Desempregado", v: 68 },
+  { l: "Sem cônjuge", v: 24 },
+  { l: "Cada ano de idade", v: 1.4 },
+  { l: "Cada filho a mais", v: -26 },
+  { l: "Pós-graduação", v: -38 },
+  { l: "Mulher", v: -64 },
+], { min: -110, max: 175, base: 0, axis: true, fmt: v => (v > 0 ? "+" : "") + v.toString().replace(".", ",") + " min" });
+
+bars("orLog", [
+  { l: "Pós-graduação (vs. médio)", v: 3.73 },
+  { l: "Conta própria (vs. privado)", v: 3.56 },
+  { l: "Bacharelado (vs. médio)", v: 2.78 },
+  { l: "Fim de semana", v: 1.93 },
+  { l: "Cada filho a mais", v: 1.18 },
+  { l: "Setor público (vs. privado)", v: 0.69 },
+  { l: "Serviços (vs. gerência)", v: 0.34 },
+  { l: "Produção/transporte", v: 0.17 },
+], { min: -0.9, max: 4.7, base: 1, axis: true, fmt: v => "× " + v.toFixed(2).replace(".", ",") });
+
+const grupos = [["Empregado", 196, 330], ["Desempregado", 289, 368], ["Fora do mercado", 396, 453]];
+document.getElementById("lazerGrupo").innerHTML = grupos.map(([g, u, f]) => `
+  <div class="row"><div class="lab">${g}</div><div>
+    <div class="track" style="height:18px;margin-bottom:4px"><div class="bar" style="left:0;height:18px;width:${u / 5.2}%;background:var(--teal)"></div><div class="val" style="left:${u / 5.2 + 1}%;top:0">${u} min</div></div>
+    <div class="track" style="height:18px"><div class="bar" style="left:0;height:18px;width:${f / 5.2}%;background:var(--orange)"></div><div class="val" style="left:${f / 5.2 + 1}%;top:0">${f} min</div></div>
+  </div></div>`).join("");
+
+bars("quantis", [
+  { l: "10% têm até", v: 60, c: "var(--teal)" },
+  { l: "25% têm até", v: 160, c: "var(--teal)" },
+  { l: "Mediana", v: 300, c: "var(--navy)" },
+  { l: "75% têm até", v: 480, c: "var(--teal)" },
+  { l: "90% têm até", v: 645, c: "var(--teal)" },
+], { min: 0, max: 800, base: 0, axis: false, fmt: v => v + " min" });
+
+bars("wfhShare", [
+  { l: "Trabalhou fora", v: 60.7, c: "var(--teal)" },
+  { l: "Trabalhou em casa", v: 39.3, c: "var(--orange)" },
+], { min: 0, max: 80, base: 0, axis: false, fmt: v => v.toString().replace(".", ",") + "%" });
+
+const CM = {
+  "0.5":  { vn: 229, fn: 75, fp: 59, vp: 107, acc: 71.5, sens: 58.8, spec: 79.5, prec: 64.5 },
+  "0.35": { vn: 167, fn: 31, fp: 121, vp: 151, acc: 67.7, sens: 83.0, spec: 58.0, prec: 55.5 },
+};
+function renderCM(l) {
+  const c = CM[l], f = x => x.toFixed(1).replace(".", ",") + "%";
+  document.getElementById("cm").innerHTML = `
+    <div class="h"></div><div class="h">Real: fora</div><div class="h">Real: em casa</div>
+    <div class="h">Previu: fora</div><div class="ok">${c.vn}<br><small>acertos</small></div><div class="bad">${c.fn}<br><small>perdidos (FN)</small></div>
+    <div class="h">Previu: em casa</div><div class="bad">${c.fp}<br><small>alarmes falsos (FP)</small></div><div class="ok">${c.vp}<br><small>encontrados</small></div>`;
+  document.getElementById("mets").innerHTML = `<table>
+    <tr><td>Acurácia (acerto geral)</td><td>${f(c.acc)}</td></tr>
+    <tr><td>Sensibilidade (acha quem trabalhou em casa)</td><td>${f(c.sens)}</td></tr>
+    <tr><td>Especificidade (acha quem trabalhou fora)</td><td>${f(c.spec)}</td></tr>
+    <tr><td>Precisão (quando diz "em casa", acerta)</td><td>${f(c.prec)}</td></tr></table>`;
+}
+document.querySelectorAll("#tg button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#tg button").forEach(x => x.classList.toggle("on", x === b));
+  renderCM(b.dataset.l);
+});
+renderCM("0.5");
+</script>
+</body>
+</html>

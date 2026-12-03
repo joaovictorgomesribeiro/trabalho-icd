@@ -1,0 +1,651 @@
+---
+title: "ICD - Grupo 5: American Time Use Survey (ATUS) 2025 - Check-in #3"
+subtitle: "Regressão linear múltipla e regressão logística"
+author: "Alan Matheus Pinto Gurgel Sousa, Carlos Tadeu Biffi, João Victor Gomes Ribeiro, Rodrigo José Pereira"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+lang: pt-BR
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    fig_caption: false
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+geometry: margin=2.2cm
+fontsize: 11pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 7, fig.height = 4, fig.align = "center",
+                      out.width = "85%")
+library(tidyverse)
+library(broom)
+library(knitr)
+library(kableExtra)
+library(scales)
+library(performance)
+library(rsample)
+library(yardstick)
+library(probably)
+library(marginaleffects)
+
+theme_set(theme_minimal(base_size = 11))
+options(knitr.kable.NA = "")
+
+# caminho relativo à pasta do .Rmd: funciona em qualquer computador do grupo
+data_dir <- normalizePath(file.path("..", "..", "..", "dados-brutos"), winslash = "/")
+
+# formatação de números em português
+f1 <- function(x, d = 1) formatC(x, format = "f", digits = d, big.mark = ".", decimal.mark = ",")
+f0 <- function(x) f1(x, 0)
+f2 <- function(x) f1(x, 2)
+f3 <- function(x) f1(x, 3)
+pct <- function(x, d = 1) paste0(f1(100 * x, d), "%")
+pval <- function(p) ifelse(p < 0.001, "< 0,001", f3(p))
+
+tab <- function(df, caption, digits = 2, ...) {
+  kable(df, format = "latex", booktabs = TRUE, caption = caption, digits = digits,
+        format.args = list(big.mark = ".", decimal.mark = ","), linesep = "", ...) %>%
+    kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 9)
+}
+
+nomes_termos <- function(x) x %>%
+  str_replace("^fim_semanaFim de semana", "Fim de semana") %>% str_replace("^situacao", "Situação: ") %>%
+  str_replace("^sexo", "Sexo: ") %>% str_replace("^escolaridade", "Escolaridade: ") %>%
+  str_replace("^conjuge", "Cônjuge: ") %>% str_replace("^metro", "Área: ") %>%
+  str_replace("^ocupacao", "Ocupação: ") %>% str_replace("^vinculo", "Vínculo: ") %>%
+  str_replace("^jornada", "Jornada: ") %>% str_replace("^I\\(idade\\^2\\)", "idade²") %>%
+  str_replace(":situacao", " x Situação: ") %>%
+  str_replace("\\(Intercept\\)", "Intercepto")
+```
+
+```{r dados}
+# TUCC2/TUCC4/TUSTARTTIM/TUSTOPTIME são horários (hh:mm:ss): lidos como texto, não são usados
+tipos <- cols(.default = "d", TUCASEID = "c",
+              TUCC2 = "c", TUCC4 = "c", TUSTARTTIM = "c", TUSTOPTIME = "c")
+sumfile <- read_csv(file.path(data_dir, "atussum-2025/atussum_2025.dat"), col_types = tipos)
+resp    <- read_csv(file.path(data_dir, "atusresp-2025/atusresp_2025.dat"), col_types = tipos)
+act     <- read_csv(file.path(data_dir, "atusact-2025/atusact_2025.dat"), col_types = tipos)
+
+leisure_cols <- grep("^t1[23]\\d{4}$", names(sumfile), value = TRUE)
+sumfile$lazer_min <- rowSums(sumfile[leisure_cols])
+
+wfh <- act %>%
+  filter(TUTIER1CODE == 5, TUTIER2CODE == 1) %>%      # atividades 0501xx = "Working"
+  group_by(TUCASEID) %>%
+  summarise(wfh = as.integer(any(TEWHERE == 1)), .groups = "drop")
+
+base <- sumfile %>%
+  left_join(resp %>% select(TUCASEID, TRMJOCGR, TEIO1COW), by = "TUCASEID") %>%
+  left_join(wfh, by = "TUCASEID") %>%
+  mutate(
+    fim_semana = factor(if_else(TUDIARYDAY %in% c(1, 7), "Fim de semana", "Dia útil"),
+                        levels = c("Dia útil", "Fim de semana")),
+    situacao = factor(case_when(TELFS %in% 1:2 ~ "Empregado",
+                                TELFS %in% 3:4 ~ "Desempregado",
+                                TELFS == 5     ~ "Fora da força de trabalho"),
+                      levels = c("Empregado", "Desempregado", "Fora da força de trabalho")),
+    idade = TEAGE,
+    sexo = factor(if_else(TESEX == 1, "Masculino", "Feminino"), levels = c("Masculino", "Feminino")),
+    filhos = TRCHILDNUM,
+    escolaridade = factor(case_when(
+      PEEDUCA <= 38 ~ "Menos que ensino médio",
+      PEEDUCA == 39 ~ "Ensino médio completo",
+      PEEDUCA %in% 40:42 ~ "Superior incompleto/técnico",
+      PEEDUCA == 43 ~ "Bacharelado",
+      PEEDUCA %in% 44:46 ~ "Pós-graduação"),
+      levels = c("Ensino médio completo", "Menos que ensino médio",
+                 "Superior incompleto/técnico", "Bacharelado", "Pós-graduação")),
+    conjuge = factor(if_else(TRSPPRES %in% 1:2, "Com cônjuge/parceiro", "Sem cônjuge/parceiro"),
+                     levels = c("Com cônjuge/parceiro", "Sem cônjuge/parceiro")),
+    metro = factor(case_when(GTMETSTA == 1 ~ "Metropolitana",
+                             GTMETSTA == 2 ~ "Não metropolitana"),
+                   levels = c("Metropolitana", "Não metropolitana")),
+    ocupacao = factor(case_when(
+      TRMJOCGR == 1 ~ "Gerência/profissional",
+      TRMJOCGR == 2 ~ "Serviços",
+      TRMJOCGR == 3 ~ "Vendas/escritório",
+      TRMJOCGR %in% 4:5 ~ "Agro/construção/manutenção",
+      TRMJOCGR == 6 ~ "Produção/transporte"),
+      levels = c("Gerência/profissional", "Vendas/escritório", "Serviços",
+                 "Agro/construção/manutenção", "Produção/transporte")),
+    vinculo = factor(case_when(TEIO1COW %in% 4:5 ~ "Setor privado",
+                               TEIO1COW %in% 1:3 ~ "Setor público",
+                               TEIO1COW %in% 6:7 ~ "Por conta própria"),
+                     levels = c("Setor privado", "Setor público", "Por conta própria")),
+    jornada = factor(case_when(TRDPFTPT == 1 ~ "Integral", TRDPFTPT == 2 ~ "Parcial"),
+                     levels = c("Integral", "Parcial")),
+    trabalhou_casa = factor(if_else(wfh == 1, "Sim", "Não"), levels = c("Não", "Sim")),
+    estrato = if_else(is.na(wfh), "Não trabalhou no dia", as.character(trabalhou_casa))
+  )
+
+n_total <- nrow(base)
+```
+
+```{r split}
+set.seed(2025)
+divisao <- initial_split(base, prop = 0.75, strata = estrato)
+treino <- training(divisao)
+teste  <- testing(divisao)
+
+vars_lin <- c("lazer_min", "fim_semana", "situacao", "idade", "sexo", "filhos",
+              "escolaridade", "conjuge", "metro")
+vars_log <- c("trabalhou_casa", "ocupacao", "vinculo", "escolaridade", "fim_semana",
+              "idade", "sexo", "filhos", "jornada")
+
+lin_tr <- treino %>% select(TUCASEID, all_of(vars_lin)) %>% drop_na()
+lin_te <- teste  %>% select(TUCASEID, all_of(vars_lin)) %>% drop_na()
+log_tr <- treino %>% filter(!is.na(wfh)) %>% select(TUCASEID, all_of(vars_log)) %>% drop_na()
+log_te <- teste  %>% filter(!is.na(wfh)) %>% select(TUCASEID, all_of(vars_log)) %>% drop_na()
+
+n_metro_na <- sum(is.na(base$metro))
+n_trab     <- sum(!is.na(base$wfh))
+n_trab_na  <- base %>% filter(!is.na(wfh)) %>% select(all_of(vars_log)) %>%
+  filter(if_any(everything(), is.na)) %>% nrow()
+n_emp_sem_trab <- sum(is.na(base$wfh) & base$TELFS %in% 1:2)
+p_evento <- mean(base$trabalhou_casa[!is.na(base$wfh)] == "Sim")
+```
+
+# 1. Perguntas, variáveis e base de modelagem
+
+## 1.1 Perguntas
+
+Os dois modelos partem das variáveis-alvo definidas no Check-in #1 e exploradas no Check-in #2:
+
+1. **Regressão linear:** *Quanto tempo de lazer uma pessoa tem em um dia, e como isso varia com o dia da semana, a situação no mercado de trabalho, a idade, o sexo, a escolaridade, a presença de filhos e de cônjuge e o tipo de área onde ela mora?*
+2. **Regressão logística:** *Entre as pessoas que trabalharam no dia do diário, quem tem mais chance de ter trabalhado em casa? Como essa chance varia com a ocupação, o tipo de vínculo, a escolaridade, o dia da semana, a jornada e as características da família?*
+
+## 1.2 Variáveis resposta
+
+**`lazer_min` (numérica, minutos por dia).** É a soma, no *Activity Summary*, de todas as atividades dos grupos 12 (socializar, relaxar e lazer) e 13 (esportes, exercício e recreação) no dia do diário, como no Check-in #2. Vai de 0 a 1.440 minutos e tem `r f0(n_distinct(base$lazer_min))` valores distintos.
+
+```{r resp-lazer, fig.height=3}
+q_lazer <- quantile(base$lazer_min, c(0, .1, .25, .5, .75, .9, 1))
+ggplot(base, aes(lazer_min)) +
+  geom_histogram(binwidth = 30, fill = "#2c7fb8", color = "white", boundary = 0) +
+  geom_vline(xintercept = mean(base$lazer_min), linetype = 2, color = "#e34a33") +
+  labs(x = "Minutos de lazer e esportes no dia do diário", y = "Respondentes",
+       title = "Distribuição de lazer_min (n = 6.146, sem pesos)",
+       subtitle = "Linha tracejada: média")
+tibble(Quantil = c("Mín.", "10%", "25%", "Mediana", "75%", "90%", "Máx."),
+       Minutos = as.numeric(q_lazer)) %>%
+  pivot_wider(names_from = Quantil, values_from = Minutos) %>%
+  mutate(Média = mean(base$lazer_min), `% de zeros` = pct(mean(base$lazer_min == 0))) %>%
+  tab("Quantis de minutos de lazer por dia (amostra completa, sem pesos)", digits = 0)
+```
+
+**Escala da resposta.** A média (`r f0(mean(base$lazer_min))` min) fica perto da mediana (`r f0(median(base$lazer_min))` min), e só `r pct(mean(base$lazer_min == 0))` dos respondentes têm zero minuto de lazer. A cauda direita existe, mas é moderada. Por isso **modelamos `lazer_min` em minutos, sem log**: o log não lidaria com os zeros e tornaria a leitura dos coeficientes menos direta. Todos os modelos da Parte A usam essa mesma escala.
+
+**`trabalhou_casa` (binária).** Construída a partir do arquivo de atividades: entre as atividades de trabalho (códigos 0501xx), verificamos se alguma foi feita em casa (`TEWHERE = 1`). A variável só existe para quem **trabalhou no dia do diário** (`r f0(n_trab)` respondentes). O **evento (classe positiva) é "Sim", ter trabalhado em casa** pelo menos parte do dia. Quem é empregado, mas não trabalhou no dia sorteado (`r f0(n_emp_sem_trab)` pessoas, a maioria em fins de semana e folgas), fica fora dessa população. Não se trata de dado ausente: a pergunta simplesmente não se aplica a essas pessoas.
+
+```{r resp-wfh}
+base %>% filter(!is.na(wfh)) %>% count(trabalhou_casa) %>%
+  mutate(Proporção = pct(n / sum(n))) %>%
+  rename(`Trabalhou em casa?` = trabalhou_casa, Respondentes = n) %>%
+  tab("Distribuição de trabalhou_casa (quem trabalhou no dia do diário)")
+```
+
+O evento não é raro (`r pct(p_evento)`), então a acurácia ainda é informativa, mas será sempre comparada com a regra "prever sempre Não".
+
+## 1.3 Preditores
+
+```{r tab-preditores}
+tribble(
+  ~Variável, ~Tipo, ~`Unidade / categorias`, ~Referência, ~Modelos, ~`Por que entra`,
+  "fim_semana", "Categórica", "Dia útil; Fim de semana", "Dia útil", "Linear e logística",
+  "Check-in #2: maior diferença de lazer; fins de semana são sobreamostrados",
+  "situacao", "Categórica", "Empregado; Desempregado; Fora da força de trabalho", "Empregado", "Linear",
+  "Quem não trabalha tem mais horas livres (TELFS agrupado)",
+  "idade", "Numérica", "anos (15 a 85; 80+ com topcode)", "-", "Linear e logística",
+  "Check-in #2: correlação positiva fraca com o lazer",
+  "sexo", "Categórica", "Masculino; Feminino", "Masculino", "Linear e logística",
+  "Divisão desigual do trabalho doméstico e de cuidado",
+  "filhos", "Numérica (contagem)", "nº de filhos < 18 anos no domicílio", "-", "Linear e logística",
+  "Cuidado com crianças disputa tempo com o lazer; Check-in #2 (filhos x trabalho em casa)",
+  "escolaridade", "Categórica", "5 faixas (PEEDUCA agrupado)", "Ensino médio completo", "Linear e logística",
+  "Proxy de renda e do tipo de trabalho; categoria mais comum como referência",
+  "conjuge", "Categórica", "Com; Sem cônjuge/parceiro", "Com cônjuge/parceiro", "Linear",
+  "Arranjo familiar afeta a divisão das tarefas",
+  "metro", "Categórica", "Metropolitana; Não metropolitana", "Metropolitana", "Linear",
+  "Variável ligada ao desenho amostral (área)",
+  "ocupacao", "Categórica", "5 grupos (TRMJOCGR; agro + construção unidos)", "Gerência/profissional", "Logística",
+  "Check-in #2: principal diferenciador de quem trabalha em casa",
+  "vinculo", "Categórica", "Setor privado; Setor público; Por conta própria", "Setor privado", "Logística",
+  "Autônomos tendem a ter mais liberdade de local",
+  "jornada", "Categórica", "Integral; Parcial", "Integral", "Logística",
+  "Jornadas parciais concentram-se em serviços presenciais"
+) %>% tab("Preditores usados nos modelos") %>%
+  column_spec(3, width = "3.6cm") %>% column_spec(6, width = "5.2cm")
+```
+
+**Cuidados com vazamento.** No modelo de lazer **não** usamos os minutos de trabalho, sono ou cuidados do mesmo dia: os 1.440 minutos do dia são divididos entre essas atividades, e qualquer uma delas seria quase uma versão invertida da resposta. No modelo de trabalho em casa **não** usamos os minutos de trabalho nem o local de outras atividades, que só se conhecem depois de saber onde a pessoa trabalhou. O rendimento semanal (`TRERNWA`) também ficou de fora: ele não existe para os trabalhadores por conta própria, justamente o grupo que mais trabalha em casa, e incluí-lo excluiria esse grupo do modelo.
+
+**Categorias raras.** "Agropecuária/pesca" tinha só `r sum(base$TRMJOCGR == 4 & !is.na(base$wfh))` casos entre quem trabalhou no dia; foi unida a "Construção/manutenção", outro grupo de trabalho manual e presencial.
+
+## 1.4 Base de modelagem e divisão treino/teste
+
+* **Base linear:** dos `r f0(n_total)` respondentes, excluímos `r n_metro_na` cujo tipo de área não é identificado pelo CPS (`GTMETSTA = 3`, para preservar o sigilo). Não há outros valores ausentes nos preditores. Restam `r f0(n_total - n_metro_na)` observações.
+* **Base logística:** dos `r f0(n_trab)` respondentes que trabalharam no dia, excluímos `r n_trab_na` sem ocupação, vínculo ou jornada (`-1`, "não se aplica", ou "trabalho sem remuneração"). Restam `r f0(n_trab - n_trab_na)` observações.
+* **Divisão:** feita **uma única vez** sobre a base completa, com `set.seed(2025)` e `rsample::initial_split(prop = 0.75)`, estratificando pela resposta binária (três estratos: trabalhou em casa, trabalhou fora, não trabalhou no dia). Assim a proporção do evento fica igual no treino e no teste, e cada respondente cai sempre do mesmo lado nos dois modelos.
+* **Pesos:** os modelos foram ajustados **sem os pesos amostrais** (`TUFINLWGT`). Os coeficientes descrevem relações **na amostra**. Incluímos como preditores variáveis do desenho (dia da semana, área metropolitana). O Apêndice B compara o modelo linear com e sem pesos.
+
+```{r tab-split}
+tibble(
+  Parte = c("Treino", "Teste", "Total"),
+  `Base linear (n)` = c(nrow(lin_tr), nrow(lin_te), nrow(lin_tr) + nrow(lin_te)),
+  `Média de lazer (min)` = c(mean(lin_tr$lazer_min), mean(lin_te$lazer_min),
+                             mean(c(lin_tr$lazer_min, lin_te$lazer_min))),
+  `Base logística (n)` = c(nrow(log_tr), nrow(log_te), nrow(log_tr) + nrow(log_te)),
+  `% trabalhou em casa` = c(pct(mean(log_tr$trabalhou_casa == "Sim")),
+                            pct(mean(log_te$trabalhou_casa == "Sim")),
+                            pct(mean(c(log_tr$trabalhou_casa, log_te$trabalhou_casa) == "Sim")))
+) %>% tab("Tamanho das bases de treino e teste", digits = 1)
+```
+
+\newpage
+
+# Parte A - Regressão linear múltipla
+
+# 2. Ajuste e interpretação dos coeficientes
+
+```{r lin-fit}
+m_ini <- lm(lazer_min ~ fim_semana + situacao + idade, data = lin_tr)
+m_amp <- lm(lazer_min ~ fim_semana + situacao + idade + sexo + filhos + escolaridade +
+              conjuge + metro, data = lin_tr)
+co_amp <- tidy(m_amp, conf.int = TRUE)
+co_ini <- tidy(m_ini, conf.int = TRUE)
+gl_amp <- glance(m_amp)
+# atalho para citar coeficientes no texto
+cf <- function(tb, termo, col = "estimate") tb[[col]][tb$term == termo]
+ic <- function(tb, termo, fmt = f1) paste0(fmt(cf(tb, termo, "conf.low")), "; ", fmt(cf(tb, termo, "conf.high")))
+```
+
+**Modelo inicial** (`r length(coef(m_ini)) - 1` coeficientes além do intercepto): `lazer_min ~ fim_semana + situacao + idade`, os três fatores que o Check-in #2 apontou como mais associados ao lazer.
+
+**Modelo ampliado** (`r length(coef(m_amp)) - 1` coeficientes além do intercepto): acrescenta sexo, filhos, escolaridade, cônjuge e área. Os dois foram ajustados no treino e `nobs()` retorna `r f0(nobs(m_amp))` para ambos, o mesmo número de linhas da base de treino. Nenhuma linha foi descartada silenciosamente.
+
+```{r lin-tab}
+co_amp %>%
+  transmute(Termo = nomes_termos(term), Estimativa = estimate, `Erro-padrão` = std.error,
+            `IC 95% inf.` = conf.low, `IC 95% sup.` = conf.high, `Valor-p` = pval(p.value)) %>%
+  tab("Modelo linear ampliado: coeficientes (resposta: minutos de lazer por dia)", digits = 2)
+```
+
+**Interpretação (dados observacionais: associações, não efeitos causais).**
+
+* **Fim de semana (categórico).** Mantidos fixos os demais preditores, o dia de fim de semana está associado, em média, a **`r f0(cf(co_amp, "fim_semanaFim de semana"))` minutos a mais de lazer** do que um dia útil (IC 95%: `r ic(co_amp, "fim_semanaFim de semana", f0)` min), ou seja, cerca de `r f1(cf(co_amp, "fim_semanaFim de semana")/60)` hora a mais.
+* **Situação no trabalho (categórico).** Com os demais preditores fixos, quem está fora da força de trabalho tem em média `r f0(cf(co_amp, "situacaoFora da força de trabalho"))` minutos a mais de lazer por dia que um empregado (IC 95%: `r ic(co_amp, "situacaoFora da força de trabalho", f0)`). Para desempregados a diferença é de `r f0(cf(co_amp, "situacaoDesempregado"))` min (IC 95%: `r ic(co_amp, "situacaoDesempregado", f0)`), com intervalo largo porque há poucos desempregados na amostra.
+* **Sexo (categórico).** Mantidos fixos os demais preditores, mulheres têm em média `r f0(abs(cf(co_amp, "sexoFeminino")))` minutos **a menos** de lazer por dia que homens (IC 95%: `r ic(co_amp, "sexoFeminino", f0)`).
+* **Filhos (numérico).** Cada filho menor de 18 anos a mais no domicílio está associado a uma diferença média de `r f1(cf(co_amp, "filhos"))` minutos de lazer (IC 95%: `r ic(co_amp, "filhos")`), com os demais preditores fixos.
+* **Idade (numérico).** Cada ano a mais de idade está associado a `r f2(cf(co_amp, "idade"))` minuto a mais de lazer por dia (IC 95%: `r ic(co_amp, "idade", f2)`), o que dá cerca de `r f0(10*cf(co_amp, "idade"))` minutos por década. A seção 4 mostra que essa relação não é linear.
+* **Escolaridade (categórico).** Em relação a quem tem ensino médio completo, quem tem pós-graduação tem `r f0(abs(cf(co_amp, "escolaridadePós-graduação")))` minutos a menos de lazer (IC 95%: `r ic(co_amp, "escolaridadePós-graduação", f0)`). As faixas "menos que médio" e "superior incompleto" não se distinguem da referência.
+
+**Teste F global.** H~0~: todos os coeficientes (exceto o intercepto) são zero. F = `r f1(gl_amp$statistic)` com `r gl_amp$df` e `r f0(gl_amp$df.residual)` graus de liberdade, valor-p `r pval(gl_amp$p.value)`. **Há forte evidência de que pelo menos um preditor está associado ao tempo de lazer.** Com `r f0(nobs(m_amp))` observações, porém, quase qualquer associação dá valor-p minúsculo, então olhamos sobretudo para o tamanho dos coeficientes e para os ICs.
+
+```{r lin-ini-vs-amp}
+full_join(co_ini %>% select(term, Inicial = estimate),
+          co_amp %>% select(term, Ampliado = estimate), by = "term") %>%
+  filter(term %in% co_ini$term) %>%
+  mutate(Termo = nomes_termos(term), Diferença = Ampliado - Inicial,
+         `Variação %` = pct(Diferença / Inicial)) %>%
+  select(Termo, Inicial, Ampliado, Diferença, `Variação %`) %>%
+  tab("Coeficientes comuns aos dois modelos (minutos)", digits = 2)
+```
+
+**Mudanças entre o modelo inicial e o ampliado.** Nenhum coeficiente mudou de sinal. Fim de semana e "fora da força de trabalho" quase não se alteraram. Quem mais mudou foi a **idade**, que passou de `r f2(cf(co_ini, "idade"))` para `r f2(cf(co_amp, "idade"))` min/ano (`r pct((cf(co_amp, "idade") - cf(co_ini, "idade"))/cf(co_ini, "idade"))`). O motivo lembra o caso do jornal no exemplo *Advertising*: no modelo inicial, a idade carrega parte do efeito de **não ter filhos pequenos em casa**, porque pessoas mais velhas raramente têm filhos menores de 18 anos (correlação idade x filhos na amostra de `r f2(cor(lin_tr$idade, lin_tr$filhos))`). Quando `filhos` entra no modelo, essa parte da associação passa para ele, e o coeficiente da idade encolhe.
+
+# 3. Qualidade do ajuste e diagnóstico
+
+```{r lin-medidas}
+tibble(Medida = c("R²", "R² ajustado", "RSE (min)", "Média da resposta no treino (min)", "RSE / média"),
+       Valor = c(f3(gl_amp$r.squared), f3(gl_amp$adj.r.squared), f1(gl_amp$sigma),
+                 f1(mean(lin_tr$lazer_min)), pct(gl_amp$sigma / mean(lin_tr$lazer_min)))) %>%
+  tab("Medidas de ajuste do modelo ampliado (treino)")
+```
+
+O modelo ampliado explica **`r pct(gl_amp$r.squared)` da variação** do tempo de lazer. O **RSE é de `r f0(gl_amp$sigma)` minutos**: mesmo conhecendo todos os preditores, o lazer de uma pessoa se desvia da média prevista em cerca de `r f1(gl_amp$sigma/60)` horas, o que equivale a **`r pct(gl_amp$sigma / mean(lin_tr$lazer_min), 0)` da média** (`r f0(mean(lin_tr$lazer_min))` min). É um erro grande, bem maior que os 23% do exemplo *Advertising*. O tempo de lazer de um dia específico depende muito de fatores que a base não registra (planos do dia, clima, saúde, hábitos).
+
+```{r lin-checkmodel, fig.height=6.5, fig.width=8, out.width="95%"}
+plot(check_model(m_amp, check = c("linearity", "homogeneity", "qq", "outliers")))
+```
+
+```{r lin-resid-idade, fig.height=2.8}
+aug_amp <- augment(m_amp) %>% mutate(rstud = rstudent(m_amp), cook = cooks.distance(m_amp))
+ggplot(aug_amp, aes(idade, .resid)) +
+  geom_point(alpha = 0.12) + geom_smooth(method = "loess", color = "#e34a33", se = FALSE) +
+  geom_hline(yintercept = 0, linetype = 2) +
+  labs(x = "Idade (anos)", y = "Resíduo (min)", title = "Resíduos do modelo ampliado contra a idade")
+```
+
+```{r lin-diag-calc}
+n_tr <- nobs(m_amp); p_amp <- length(coef(m_amp)) - 1
+lev_media <- (p_amp + 1) / n_tr
+out_tab <- aug_amp %>% filter(abs(rstud) > 3)
+vif_tab <- check_collinearity(m_amp)
+res_grupo <- aug_amp %>% group_by(fim_semana, situacao) %>%
+  summarise(`Resíduo médio (min)` = mean(.resid), n = n(), .groups = "drop")
+```
+
+* **Não linearidade.** Nos resíduos contra os ajustados, a linha suavizada fica quase plana, sem um U marcado. Ela só sobe um pouco nos menores valores ajustados (abaixo de cerca de 100 min), onde há poucos pontos. Há uma **fronteira diagonal** na parte de baixo: como o lazer não pode ser negativo, o resíduo nunca fica abaixo de "−ajustado". Isso é efeito do limite em zero, não uma curva. Contra a idade (segundo gráfico) os resíduos formam um **U suave**, positivos entre os mais jovens e os mais velhos, o que sugere um termo quadrático em idade (seção 4).
+* **Variância não constante.** Sim, há um **funil**: o gráfico *homogeneity* sobe da esquerda para a direita. Quem tem pouco lazer previsto (empregados em dia útil) varia pouco; quem tem muito lazer previsto (aposentados no fim de semana) varia bastante. Os erros-padrão do `lm()` ficam, por isso, um pouco otimistas para os grupos de lazer alto.
+* **Normalidade.** O gráfico Q-Q (sem tendência) fica perto da linha, com desvios leves nas caudas. Com `r f0(n_tr)` observações, isso pouco afeta os ICs dos coeficientes, mas afeta os **intervalos de predição** (seção 4).
+* **Outliers.** `r nrow(out_tab)` observações têm resíduo studentizado acima de 3 em módulo (`r pct(nrow(out_tab)/n_tr, 2)` da base de treino). **Todas são positivas**: pessoas com `r f0(min(out_tab$lazer_min))` a `r f0(max(out_tab$lazer_min))` minutos de lazer (13 a 19 horas) para uma previsão de 3 a 8 horas. São dias legítimos e raros (assistir TV o dia inteiro, viagem, festa). Não há sinal de erro de registro, e por isso **não foram removidas**. Elas mostram que o modelo não descreve bem a cauda direita da distribuição (lista no Apêndice A).
+* **Alavancagem e influência.** A alavancagem média é (p + 1)/n = `r f1(lev_media, 4)`, e a máxima é `r f1(max(aug_amp$.hat), 4)` (cerca de `r f0(max(aug_amp$.hat)/lev_media)` vezes a média). Os valores mais altos vêm de combinações raras (p. ex. desempregados com muitos filhos). A maior **distância de Cook é `r f3(max(aug_amp$cook))`**, muito abaixo de 0,5 ou 1, e no gráfico de influência todos os pontos ficam dentro das curvas. **Nenhuma observação sozinha muda o ajuste.**
+* **Colinearidade.** Todos os VIF ficam entre `r f2(min(vif_tab$VIF))` e `r f2(max(vif_tab$VIF))`, bem abaixo de 5. A maior colinearidade é entre idade, situação no trabalho e filhos, como esperado, mas é inofensiva.
+* **Correlação entre os erros.** A ATUS entrevista **apenas uma pessoa por domicílio**, então não há o problema de pessoas da mesma casa. Ainda assim, respondentes do mesmo estado ou do mesmo mês (feriados, estações do ano) podem ter erros parecidos, e o desenho do CPS é por conglomerados. Se isso acontecer, os erros-padrão aqui estão **subestimados** e os ICs são um pouco estreitos demais.
+
+```{r lin-vif}
+vif_tab %>% as.data.frame() %>% as_tibble() %>% select(Preditor = Term, VIF, any_of(c(`VIF ajustado` = "VIF_adjusted"))) %>%
+  tab("Fatores de inflação da variância (modelo ampliado)")
+```
+
+# 4. Ajustes no modelo, comparação e predição
+
+**Modificações propostas.** O diagnóstico e o Check-in #2 sugerem duas mudanças:
+
+1. **Termo quadrático em idade (`idade²`):** para o U dos resíduos contra a idade.
+2. **Interação `fim_semana x situacao`:** o modelo ampliado supõe que o fim de semana acrescenta o mesmo tanto de lazer para todos. Mas quem está fora da força de trabalho não tem "folga" no fim de semana. A tabela abaixo mostra os resíduos médios por grupo: o modelo ampliado **subestima** o lazer de empregados no fim de semana e o **superestima** em dia útil, e o contrário acontece com quem está fora da força de trabalho.
+
+```{r lin-res-grupo}
+res_grupo %>% rename(Dia = fim_semana, Situação = situacao) %>%
+  tab("Resíduo médio do modelo ampliado por dia e situação no trabalho (treino)", digits = 1)
+```
+
+```{r lin-mod}
+m_mod <- lm(lazer_min ~ fim_semana * situacao + idade + I(idade^2) + sexo + filhos +
+              escolaridade + conjuge + metro, data = lin_tr)
+co_mod <- tidy(m_mod, conf.int = TRUE)
+b_fds <- cf(co_mod, "fim_semanaFim de semana")
+b_int <- cf(co_mod, "fim_semanaFim de semana:situacaoFora da força de trabalho")
+b_id <- cf(co_mod, "idade"); b_id2 <- cf(co_mod, "I(idade^2)")
+idade_min <- -b_id / (2 * b_id2)
+co_mod %>% filter(str_detect(term, ":|idade")) %>%
+  transmute(Termo = nomes_termos(term), Estimativa = estimate, `IC 95% inf.` = conf.low,
+            `IC 95% sup.` = conf.high, `Valor-p` = pval(p.value)) %>%
+  tab("Modelo modificado: termos novos e de idade", digits = 3)
+```
+
+**Interpretação dos termos novos.** No modelo modificado, o fim de semana está associado a **`r f0(b_fds)` minutos a mais de lazer para empregados**, mas a só **`r f0(b_fds + b_int)` minutos a mais para quem está fora da força de trabalho** (`r f0(b_fds)` menos `r f0(abs(b_int))` do termo de interação). Ou seja, a diferença entre os dois grupos é muito maior num dia útil do que num fim de semana. Para a idade, a relação é uma parábola com mínimo perto dos **`r f0(idade_min)` anos**: o lazer cai um pouco do começo da vida adulta até a meia-idade e volta a subir depois, mantidos fixos os demais preditores (inclusive a situação no trabalho).
+
+```{r lin-comp}
+rmse_teste <- function(m) sqrt(mean((lin_te$lazer_min - predict(m, newdata = lin_te))^2))
+media_tr <- mean(lin_tr$lazer_min)
+comp <- tibble(
+  Modelo = c("Nulo (média do treino)", "Inicial", "Ampliado", "Modificado"),
+  `Obs. (treino)` = c(nrow(lin_tr), nobs(m_ini), nobs(m_amp), nobs(m_mod)),
+  Coeficientes = c(1, length(coef(m_ini)), length(coef(m_amp)), length(coef(m_mod))),
+  `R²` = c(0, summary(m_ini)$r.squared, summary(m_amp)$r.squared, summary(m_mod)$r.squared),
+  `R² ajustado` = c(0, summary(m_ini)$adj.r.squared, summary(m_amp)$adj.r.squared, summary(m_mod)$adj.r.squared),
+  `RSE treino (min)` = c(sd(lin_tr$lazer_min), sigma(m_ini), sigma(m_amp), sigma(m_mod)),
+  `RMSE teste (min)` = c(sqrt(mean((lin_te$lazer_min - media_tr)^2)), rmse_teste(m_ini),
+                         rmse_teste(m_amp), rmse_teste(m_mod))
+)
+comp %>% tab("Comparação dos modelos lineares (RMSE calculado no teste)", digits = 3)
+a1 <- anova(m_ini, m_amp); a2 <- anova(m_amp, m_mod)
+```
+
+**Testes F parciais** (cada modelo está contido no seguinte):
+
+* Inicial x ampliado: F = `r f1(a1$F[2])` com `r a1$Df[2]` e `r f0(a1$Res.Df[2])` g.l., valor-p `r pval(a1[["Pr(>F)"]][2])`. Sexo, filhos, escolaridade, cônjuge e área, juntos, melhoram o ajuste.
+* Ampliado x modificado: F = `r f1(a2$F[2])` com `r a2$Df[2]` e `r f0(a2$Res.Df[2])` g.l., valor-p `r pval(a2[["Pr(>F)"]][2])`. A interação e o termo quadrático também melhoram o ajuste.
+
+**Treino x teste.** O RMSE de teste do modelo modificado (`r f1(comp$"RMSE teste (min)"[4])` min) é só `r pct(comp$"RMSE teste (min)"[4]/comp$"RSE treino (min)"[4] - 1)` maior que o RSE do treino (`r f1(comp$"RSE treino (min)"[4])` min). **Não há sinal de sobreajuste**, o que é esperado com 15 coeficientes e mais de 4.500 observações. Em relação ao modelo nulo, o modelo modificado reduz o erro de previsão de `r f0(comp$"RMSE teste (min)"[1])` para `r f0(comp$"RMSE teste (min)"[4])` minutos (`r pct(1 - comp$"RMSE teste (min)"[4]/comp$"RMSE teste (min)"[1])`): a melhora é real, mas modesta.
+
+**Modelo final: o modificado.** Ele tem o maior R² ajustado (`r f3(comp$"R² ajustado"[4])`), o menor RMSE de teste, é preferido no teste F parcial e corrige os dois padrões vistos no diagnóstico (U na idade e resíduos sistemáticos por dia x situação). O funil de variância e a cauda direita continuam lá e estão listados como limitação.
+
+```{r lin-pred}
+perfis_lin <- tibble(
+  Perfil = c("A: mulher, 35 anos, empregada, bacharel, 2 filhos, com cônjuge, dia útil",
+             "B: homem, 70 anos, fora da força de trabalho, ensino médio, sem filhos, com cônjuge, fim de semana"),
+  fim_semana = factor(c("Dia útil", "Fim de semana"), levels = levels(base$fim_semana)),
+  situacao = factor(c("Empregado", "Fora da força de trabalho"), levels = levels(base$situacao)),
+  idade = c(35, 70),
+  sexo = factor(c("Feminino", "Masculino"), levels = levels(base$sexo)),
+  filhos = c(2, 0),
+  escolaridade = factor(c("Bacharelado", "Ensino médio completo"), levels = levels(base$escolaridade)),
+  conjuge = factor(c("Com cônjuge/parceiro", "Com cônjuge/parceiro"), levels = levels(base$conjuge)),
+  metro = factor(c("Metropolitana", "Metropolitana"), levels = levels(base$metro))
+)
+pc <- predict(m_mod, perfis_lin, interval = "confidence")
+pp <- predict(m_mod, perfis_lin, interval = "prediction")
+tibble(Perfil = perfis_lin$Perfil, `Previsão (min)` = pc[, "fit"],
+       `IC 95% média` = paste0("[", f0(pc[, "lwr"]), "; ", f0(pc[, "upr"]), "]"),
+       `IP 95% nova obs.` = paste0("[", f0(pp[, "lwr"]), "; ", f0(pp[, "upr"]), "]")) %>%
+  tab("Previsões do modelo final para dois perfis (áreas metropolitanas)", digits = 0) %>%
+  column_spec(1, width = "7cm")
+```
+
+**Leitura dos intervalos.** Para o perfil A, o modelo prevê em média `r f0(pc[1, "fit"])` minutos de lazer num dia útil, e o **IC 95% para a média** desse perfil vai de `r f0(pc[1, "lwr"])` a `r f0(pc[1, "upr"])` minutos. Esse intervalo só reflete a incerteza sobre os coeficientes, que é pequena com tantas observações. O **intervalo de predição** para *uma* mulher específica com esse perfil vai de `r f0(pp[1, "lwr"])` a `r f0(pp[1, "upr"])` minutos, muito mais largo. Ele soma à incerteza dos coeficientes a **variação individual** em torno da média (o erro aleatório do modelo, com desvio-padrão estimado de `r f0(sigma(m_mod))` min), que não diminui com mais dados. O limite inferior **negativo** do perfil A é um sinal claro das falhas do modelo: a distribuição normal e de variância constante dos erros não respeita o fato de que o lazer não pode ser menor que zero. Para o perfil B a previsão é de `r f0(pc[2, "fit"])` min (cerca de `r f0(pc[2, "fit"]/60)` horas), e o intervalo de predição tem cerca de `r f0((pp[2, "upr"] - pp[2, "lwr"])/60)` horas de largura.
+
+\newpage
+
+# Parte B - Regressão logística
+
+# 5. Ajuste e interpretação
+
+A resposta é `factor(trabalhou_casa, levels = c("Não", "Sim"))`, então o `glm()` modela **P(trabalhou em casa = Sim)**. Os modelos foram ajustados nas `r f0(nrow(log_tr))` observações de treino de quem trabalhou no dia (`nobs` = `r f0(nrow(log_tr))`).
+
+* **Simples:** `trabalhou_casa ~ ocupacao`. A ocupação é o preditor principal, segundo o Check-in #2.
+* **Múltiplo:** `trabalhou_casa ~ ocupacao + vinculo + escolaridade + fim_semana + idade + sexo + filhos + jornada`.
+
+```{r log-fit}
+g_simp <- glm(trabalhou_casa ~ ocupacao, family = binomial, data = log_tr)
+g_mult <- glm(trabalhou_casa ~ ocupacao + vinculo + escolaridade + fim_semana + idade +
+                sexo + filhos + jornada, family = binomial, data = log_tr)
+or_s <- tidy(g_simp, exponentiate = TRUE, conf.int = TRUE)
+or_m <- tidy(g_mult, exponentiate = TRUE, conf.int = TRUE)
+or_m %>%
+  transmute(Termo = nomes_termos(term), `Razão de chances` = estimate,
+            `IC 95% inf.` = conf.low, `IC 95% sup.` = conf.high, `Valor-p` = pval(p.value)) %>%
+  tab("Regressão logística múltipla: razões de chances, exp(beta), para trabalhar em casa", digits = 3)
+```
+
+**Interpretação das razões de chances (RC).**
+
+* **Vínculo (categórico).** Mantidos fixos os demais preditores, a chance de trabalhar em casa para quem trabalha **por conta própria** é **`r f2(cf(or_m, "vinculoPor conta própria"))` vezes** a chance de um empregado do setor privado (IC 95%: `r ic(or_m, "vinculoPor conta própria", f2)`). Para o setor público, a RC é `r f2(cf(or_m, "vinculoSetor público"))` (IC 95%: `r ic(or_m, "vinculoSetor público", f2)`), uma chance cerca de `r pct(1 - cf(or_m, "vinculoSetor público"), 0)` menor que no setor privado.
+* **Ocupação (categórico).** Com os demais preditores fixos, a chance de trabalhar em casa em ocupações de **produção/transporte** é `r f2(cf(or_m, "ocupacaoProdução/transporte"))` vezes a de gerência/profissional (IC 95%: `r ic(or_m, "ocupacaoProdução/transporte", f2)`), ou seja, cerca de `r pct(1 - cf(or_m, "ocupacaoProdução/transporte"), 0)` menor. Em **serviços**, a RC é `r f2(cf(or_m, "ocupacaoServiços"))`.
+* **Escolaridade (categórico).** Com os demais preditores fixos, a chance para quem tem **pós-graduação** é `r f2(cf(or_m, "escolaridadePós-graduação"))` vezes a de quem tem ensino médio completo (IC 95%: `r ic(or_m, "escolaridadePós-graduação", f2)`), e para bacharéis é `r f2(cf(or_m, "escolaridadeBacharelado"))` vezes.
+* **Fim de semana (categórico).** Entre quem trabalhou no dia, trabalhar num fim de semana multiplica a chance de ter trabalhado em casa por `r f2(cf(or_m, "fim_semanaFim de semana"))` (IC 95%: `r ic(or_m, "fim_semanaFim de semana", f2)`). Faz sentido: trabalho no fim de semana costuma ser "pôr em dia" tarefas de escritório em casa.
+* **Filhos (numérico).** Cada filho menor de 18 anos a mais multiplica a chance de trabalhar em casa por `r f2(cf(or_m, "filhos"))` (IC 95%: `r ic(or_m, "filhos", f2)`), mantidos fixos os demais preditores.
+* **Idade (numérico).** Cada ano a mais multiplica a chance por `r f3(cf(or_m, "idade"))`, e cada década por `r f2(cf(or_m, "idade")^10)`.
+* Sexo (RC = `r f2(cf(or_m, "sexoFeminino"))`, IC: `r ic(or_m, "sexoFeminino", f2)`) **não** mostra associação depois de controlar pelos demais preditores. A jornada parcial tem um IC que encosta em 1.
+
+**Chance não é probabilidade.** A tabela abaixo usa o modelo múltiplo para calcular a probabilidade prevista de três perfis bem diferentes, todos em dia útil e jornada integral, e depois troca só o dia para fim de semana. A **mesma** RC de `r f2(cf(or_m, "fim_semanaFim de semana"))` produz variações de probabilidade bem diferentes:
+
+```{r log-perfis}
+perfis_log <- tibble(
+  Perfil = c("1: profissional, conta própria, pós-graduação, 45 anos, mulher, 1 filho",
+             "2: vendas/escritório, setor privado, ensino médio, 30 anos, mulher, sem filhos",
+             "3: produção/transporte, setor privado, ensino médio, 40 anos, homem, 2 filhos"),
+  ocupacao = factor(c("Gerência/profissional", "Vendas/escritório", "Produção/transporte"), levels = levels(base$ocupacao)),
+  vinculo = factor(c("Por conta própria", "Setor privado", "Setor privado"), levels = levels(base$vinculo)),
+  escolaridade = factor(c("Pós-graduação", "Ensino médio completo", "Ensino médio completo"), levels = levels(base$escolaridade)),
+  fim_semana = factor("Dia útil", levels = levels(base$fim_semana)),
+  idade = c(45, 30, 40),
+  sexo = factor(c("Feminino", "Feminino", "Masculino"), levels = levels(base$sexo)),
+  filhos = c(1, 0, 2),
+  jornada = factor("Integral", levels = levels(base$jornada))
+)
+p_util <- predict(g_mult, perfis_log, type = "response")
+p_fds  <- predict(g_mult, perfis_log %>% mutate(fim_semana = factor("Fim de semana", levels = levels(base$fim_semana))),
+                  type = "response")
+tibble(Perfil = perfis_log$Perfil, `P(casa) dia útil` = pct(p_util), `P(casa) fim de semana` = pct(p_fds),
+       `Diferença (p.p.)` = f1(100 * (p_fds - p_util))) %>%
+  tab("Probabilidade prevista de trabalhar em casa: mesma RC, efeitos diferentes") %>%
+  column_spec(1, width = "8.5cm")
+```
+
+Para o perfil 1, que já tem probabilidade alta, o fim de semana acrescenta `r f1(100*(p_fds[1]-p_util[1]))` pontos percentuais. Para o perfil 2 acrescenta `r f1(100*(p_fds[2]-p_util[2]))` p.p. Para o perfil 3, com probabilidade muito baixa, só `r f1(100*(p_fds[3]-p_util[3]))` p.p. Multiplicar a chance por um mesmo fator muda pouco a probabilidade perto de 0% e de 100%, e muda mais quanto mais perto de 50% o perfil está (ou para onde ele se move).
+
+```{r log-ame}
+ame <- avg_comparisons(g_mult, variables = c("fim_semana", "filhos", "vinculo", "escolaridade"))
+ame_df <- as_tibble(ame)
+ame_df %>% transmute(Preditor = term, Contraste = contrast, `Variação média em P (p.p.)` = 100 * estimate,
+                     `IC 95% inf.` = 100 * conf.low, `IC 95% sup.` = 100 * conf.high) %>%
+  tab("Variação média na probabilidade de trabalhar em casa (marginaleffects, treino)", digits = 1)
+```
+
+Em média, considerando todas as pessoas do treino, trabalhar por conta própria em vez de no setor privado está associado a cerca de `r f0(100*ame_df$estimate[ame_df$term=="vinculo" & str_detect(ame_df$contrast, "conta")])` p.p. a mais na probabilidade de trabalhar em casa, e o fim de semana a cerca de `r f0(100*ame_df$estimate[ame_df$term=="fim_semana"])` p.p. a mais.
+
+```{r log-simp-mult}
+full_join(or_s %>% select(term, `RC simples` = estimate),
+          or_m %>% select(term, `RC múltiplo` = estimate), by = "term") %>%
+  filter(str_detect(term, "ocupacao")) %>%
+  mutate(Termo = nomes_termos(term)) %>% select(Termo, `RC simples`, `RC múltiplo`) %>%
+  tab("Razões de chances da ocupação no modelo simples e no múltiplo", digits = 3)
+```
+
+**Associação marginal x condicional.** Nenhuma RC de ocupação mudou de lado em relação a 1 (todas continuam abaixo de 1), mas **todas se aproximaram de 1** no modelo múltiplo. A de vendas/escritório foi de `r f2(cf(or_s, "ocupacaoVendas/escritório"))` para `r f2(cf(or_m, "ocupacaoVendas/escritório"))`, e o IC passou a incluir 1. Como no exemplo dos estudantes da base *Default*, a associação marginal mistura duas coisas: as ocupações de gerência/profissionais concentram quem tem **bacharelado ou pós-graduação** (`r pct(mean(log_tr$escolaridade[log_tr$ocupacao=="Gerência/profissional"] %in% c("Bacharelado","Pós-graduação")), 0)` dos profissionais contra `r pct(mean(log_tr$escolaridade[log_tr$ocupacao!="Gerência/profissional"] %in% c("Bacharelado","Pós-graduação")), 0)` nas demais ocupações). Parte da diferença que o modelo simples atribui à ocupação é, na verdade, associação com a escolaridade e o vínculo. Mesmo assim, comparando pessoas com mesma escolaridade e vínculo, a ocupação continua importante, sobretudo para produção/transporte e serviços.
+
+# 6. Desempenho como classificador
+
+Todas as medidas abaixo são calculadas no **conjunto de teste** (`r f0(nrow(log_te))` pessoas, `r pct(mean(log_te$trabalhou_casa=="Sim"))` com o evento). Nas funções do `yardstick` usamos sempre `event_level = "second"` ("Sim").
+
+```{r log-test}
+prev_te <- log_te %>% mutate(.prob = predict(g_mult, log_te, type = "response"))
+prev_tr <- log_tr %>% mutate(.prob = predict(g_mult, log_tr, type = "response"))
+classe <- function(p, lim) factor(if_else(p >= lim, "Sim", "Não"), levels = c("Não", "Sim"))
+mets <- metric_set(accuracy, sens, spec, precision)
+lim_novo <- 0.35
+avalia <- function(lim) {
+  d <- prev_te %>% mutate(.pred = classe(.prob, lim))
+  list(cm = table(Previsto = d$.pred, Real = d$trabalhou_casa),
+       m = mets(d, truth = trabalhou_casa, estimate = .pred, event_level = "second"))
+}
+r50 <- avalia(0.5); rnovo <- avalia(lim_novo)
+cm_tab <- function(cm, lim) {
+  tibble(` ` = c("Previsto: Não", "Previsto: Sim"),
+         `Real: Não` = c(paste0("VN = ", cm["Não", "Não"]), paste0("FP = ", cm["Sim", "Não"])),
+         `Real: Sim` = c(paste0("FN = ", cm["Não", "Sim"]), paste0("VP = ", cm["Sim", "Sim"]))) %>%
+    tab(paste0("Matriz de confusão no teste, limiar ", f2(lim)))
+}
+gm <- function(r, met) r$m$.estimate[r$m$.metric == met]
+cm50 <- r50$cm
+```
+
+## 6.1 Limiar 0,5
+
+```{r cm50}
+cm_tab(r50$cm, 0.5)
+```
+
+Com o limiar 0,5, o modelo acerta `r cm50["Sim","Sim"]` pessoas que trabalharam em casa (**VP**) e `r cm50["Não","Não"]` que trabalharam fora (**VN**). Ele aponta `r cm50["Sim","Não"]` pessoas como "em casa" quando trabalharam fora (**FP**) e deixa de identificar `r cm50["Não","Sim"]` que estavam em casa (**FN**).
+
+```{r metricas}
+p_maj <- mean(prev_te$trabalhou_casa == "Não")
+tibble(
+  Métrica = c("Acurácia", "Sensibilidade", "Especificidade", "Precisão"),
+  `Significado no nosso problema` = c(
+    "fração de pessoas classificadas corretamente (casa ou fora)",
+    "entre quem trabalhou em casa, fração que o modelo identificou",
+    "entre quem trabalhou fora, fração que o modelo classificou como fora",
+    "entre quem o modelo apontou como em casa, fração que de fato estava"),
+  `Sempre Não` = c(p_maj, 0, 1, NA),
+  `Limiar 0,5` = c(gm(r50, "accuracy"), gm(r50, "sens"), gm(r50, "spec"), gm(r50, "precision")),
+  `Limiar 0,35` = c(gm(rnovo, "accuracy"), gm(rnovo, "sens"), gm(rnovo, "spec"), gm(rnovo, "precision"))
+) %>% tab("Métricas no conjunto de teste", digits = 3) %>% column_spec(2, width = "6.5cm")
+```
+
+* **Falso negativo:** uma pessoa que trabalhou em casa, mas que o modelo diz que trabalhou fora. **Falso positivo:** uma pessoa que foi ao local de trabalho, mas que o modelo diz que ficou em casa.
+* **Régua mínima.** Como `r pct(p_maj)` do teste trabalhou fora, a regra "sempre Não" já acerta `r pct(p_maj)`. O modelo com limiar 0,5 chega a **`r pct(gm(r50, "accuracy"))` de acurácia**: só `r f1(100*(gm(r50, "accuracy") - p_maj))` p.p. acima da régua. O ganho real está em **identificar quem trabalha em casa**: a régua tem sensibilidade zero, e o modelo encontra `r pct(gm(r50, "sens"), 0)` dessas pessoas, acertando em `r pct(gm(r50, "precision"), 0)` das vezes em que aponta "em casa".
+
+## 6.2 Outro limiar: 0,35
+
+**Qual erro é mais grave?** Pensamos no uso do modelo para **identificar trabalhadores remotos**, por exemplo para dimensionar políticas de apoio ao *home office* (internet, ergonomia, creche) ou para escolher quem recebe um módulo extra de perguntas sobre trabalho remoto. Nesse uso, **deixar de identificar quem trabalha em casa (FN) é o erro mais caro**: essa pessoa fica fora da política ou da pesquisa. Incluir por engano alguém que trabalha fora (FP) custa menos, porque essa pessoa pode ser descartada numa etapa seguinte. Por isso **baixamos o limiar** para aumentar a sensibilidade. Escolhemos **`r f2(lim_novo)`** porque, na tabela de limiares abaixo, é o ponto em que a sensibilidade passa de 80% sem que a especificidade caia muito abaixo de 60%, e o índice J (sens + espec − 1) fica perto do máximo.
+
+```{r cm-novo}
+cm_tab(rnovo$cm, lim_novo)
+```
+
+```{r thresh}
+threshold_perf(prev_te, trabalhou_casa, .prob, thresholds = seq(0.2, 0.6, 0.05),
+               metrics = metric_set(sens, spec, precision, accuracy, j_index), event_level = "second") %>%
+  select(.threshold, .metric, .estimate) %>%
+  pivot_wider(names_from = .metric, values_from = .estimate) %>%
+  rename(Limiar = .threshold, Sensibilidade = sens, Especificidade = spec, Precisão = precision,
+         Acurácia = accuracy, `J de Youden` = j_index) %>%
+  tab("Métricas no teste para vários limiares (pacote probably)", digits = 3)
+```
+
+**Ganhos e perdas.** Com o limiar `r f2(lim_novo)`, a sensibilidade sobe de `r pct(gm(r50, "sens"))` para **`r pct(gm(rnovo, "sens"))`**: os falsos negativos caem de `r r50$cm["Não","Sim"]` para `r rnovo$cm["Não","Sim"]`. Em troca, os falsos positivos sobem de `r r50$cm["Sim","Não"]` para `r rnovo$cm["Sim","Não"]`, a especificidade cai para `r pct(gm(rnovo, "spec"))`, a precisão cai para `r pct(gm(rnovo, "precision"))` (quase metade dos apontados como "em casa" trabalharam fora) e a acurácia cai `r f1(100*(gm(r50, "accuracy") - gm(rnovo, "accuracy")))` p.p. A acurácia piora, mas o modelo fica mais adequado ao objetivo.
+
+## 6.3 Curva ROC e AUC
+
+```{r roc, fig.height=3.6, out.width="65%"}
+auc_te <- roc_auc(prev_te, trabalhou_casa, .prob, event_level = "second")$.estimate
+auc_tr <- roc_auc(prev_tr, trabalhou_casa, .prob, event_level = "second")$.estimate
+bind_rows(roc_curve(prev_te, trabalhou_casa, .prob, event_level = "second") %>% mutate(Base = "Teste"),
+          roc_curve(prev_tr, trabalhou_casa, .prob, event_level = "second") %>% mutate(Base = "Treino")) %>%
+  ggplot(aes(1 - specificity, sensitivity, color = Base)) +
+  geom_path(linewidth = 0.8) + geom_abline(linetype = 2, color = "grey50") +
+  coord_equal() + scale_color_manual(values = c(Teste = "#e34a33", Treino = "#2c7fb8")) +
+  labs(x = "1 - especificidade (taxa de falsos positivos)", y = "Sensibilidade",
+       title = paste0("Curva ROC - AUC teste = ", f3(auc_te), "; treino = ", f3(auc_tr)))
+```
+
+A **AUC de teste é `r f3(auc_te)`**. Se sortearmos uma pessoa que trabalhou em casa e outra que trabalhou fora, o modelo dá probabilidade maior à primeira em cerca de `r pct(auc_te, 0)` das vezes (50% seria um classificador sem informação, 100% um classificador perfeito). É uma discriminação **razoável, não excelente**. A AUC de treino (`r f3(auc_tr)`) é praticamente igual à de teste (a de teste até ficou um pouco maior, por acaso da divisão), então **não há sinal de sobreajuste**.
+
+\newpage
+
+# 7. Problemas, limitações e o que os modelos não permitem concluir
+
+**Problemas dos dados que afetam os modelos**
+
+* **Pesos amostrais não usados:** os coeficientes descrevem a amostra, que sobrerrepresenta fins de semana (cerca de metade dos diários) e alguns grupos demográficos. O Apêndice B mostra que os coeficientes ponderados vão na mesma direção, mas alguns mudam de tamanho (desempregados, sem cônjuge). Erros-padrão que levem em conta o desenho exigiriam os pesos replicados (`atuswgts`).
+* **Um único dia por pessoa:** tanto o lazer quanto o trabalho em casa referem-se a **um dia sorteado**, não ao hábito da pessoa. Grande parte da variância não explicada é variação de um dia para outro na mesma pessoa.
+* **Subpopulação da logística:** `trabalhou_casa` só existe para quem trabalhou no dia do diário. As `r f0(n_emp_sem_trab)` pessoas empregadas que não trabalharam naquele dia ficaram fora, e a conclusão não vale para "todos os empregados".
+* **Observações excluídas:** `r n_metro_na` sem área identificada (linear) e `r n_trab_na` sem ocupação, vínculo ou jornada (logística), poucas e sem impacto relevante esperado.
+* **Variáveis em faixas e com teto:** escolaridade em 5 faixas, idade com topcode em 80 e 85 anos, categorias de ocupação agregadas (agro foi unida a construção por ter só `r sum(base$TRMJOCGR == 4 & !is.na(base$wfh))` casos).
+* **Lacuna de outubro de 2025** (paralisação do governo): não há diários desse mês.
+* **Valores extremos:** `r nrow(out_tab)` dias com 13 a 19 horas de lazer. São legítimos, mas o modelo linear não os descreve.
+
+**Limitações dos modelos**
+
+* **Variância não constante e limite em zero:** o diagnóstico mostrou um funil e a fronteira em lazer = 0. Os intervalos de predição podem ter limite inferior negativo (perfil A), o que é impossível. Um modelo para resposta não negativa (p.ex. Tweedie/gama, ou raiz quadrada da resposta) seria mais adequado.
+* **Erros-padrão possivelmente otimistas:** pela heterocedasticidade e por possível correlação dentro de estados e meses.
+* **Baixo poder explicativo do modelo linear:** R² de cerca de `r pct(summary(m_mod)$r.squared, 0)` e RMSE de teste de `r f0(rmse_teste(m_mod))` min. O modelo descreve bem as **médias de grupos**, mas prevê mal o lazer de **uma pessoa** num dia.
+* **Variáveis importantes ausentes:** renda (só para assalariados), saúde e incapacidade, tipo de vínculo no modelo de lazer, política de trabalho remoto do empregador, se a ocupação *permite* trabalho remoto, deslocamento até o trabalho.
+* **Perfis raros:** desempregados (cerca de 3% da amostra), agro/construção em casa, pessoas com 5 ou mais filhos. Previsões para esses grupos têm ICs largos, e previsões fora da faixa observada (p.ex. menores de 15 anos) não têm suporte.
+* **Linearidade no logit:** idade e filhos entram de forma linear no logit, o que não foi verificado com termos não lineares.
+
+**O que os modelos permitem concluir.** Na amostra da ATUS 2025, e **mantidos fixos os demais preditores**: (i) fim de semana, estar fora da força de trabalho, ser homem e ter menos filhos estão associados a mais minutos de lazer, com magnitudes de dezenas a mais de uma centena de minutos por dia; (ii) a diferença de lazer entre dia útil e fim de semana é muito maior para quem está empregado; (iii) entre quem trabalhou no dia, ser autônomo, ter ensino superior, trabalhar em ocupação de gerência ou profissional e trabalhar no fim de semana estão associados a chances bem maiores de ter trabalhado em casa; (iv) o classificador separa razoavelmente os dois grupos (AUC de cerca de `r f2(auc_te)`).
+
+**O que eles não permitem concluir.** (i) **Causalidade**: não dá para dizer que ter um filho *reduz* o lazer em `r f0(abs(cf(co_mod, "filhos")))` minutos, nem que fazer pós-graduação *faz* alguém trabalhar em casa; são associações em dados observacionais, sujeitas a variáveis omitidas. (ii) **Hábitos**: os modelos falam de um dia sorteado, não de quanto lazer a pessoa tem por semana nem se ela é "trabalhadora remota". (iii) **Totais populacionais**: sem os pesos, não estimam o lazer médio dos EUA nem a fração da força de trabalho em *home office*. (iv) **Previsões individuais precisas**: o erro típico de cerca de 3 horas no lazer e os cerca de 30% de erros de classificação impedem isso.
+
+# 8. O que aprendemos com os modelos?
+
+O **modelo de lazer** mostra que o quanto um americano descansa ou se diverte num dia depende, antes de tudo, de **ser fim de semana** e de **estar ou não trabalhando**. Empregados ganham cerca de `r f0(b_fds)` minutos (mais de duas horas) de lazer no fim de semana, enquanto quem está fora da força de trabalho já tem em média mais de duas horas de lazer a mais num dia útil e ganha menos com o fim de semana. Comparando pessoas parecidas em todo o resto, mulheres têm cerca de `r f0(abs(cf(co_mod, "sexoFeminino")))` minutos a menos de lazer por dia que homens, e cada filho menor de idade está associado a cerca de `r f0(abs(cf(co_mod, "filhos")))` minutos a menos. O modelo explica `r pct(summary(m_mod)$r.squared, 0)` da variação (R²) e erra em média `r f0(rmse_teste(m_mod))` minutos em pessoas que não viu, contra `r f0(comp$"RMSE teste (min)"[1])` minutos de quem simplesmente chutasse a média. Ele capta bem as diferenças entre grupos, mas o dia de cada pessoa continua muito imprevisível. O **modelo de trabalho em casa** mostra que o *home office* depende sobretudo de **como e em que a pessoa trabalha**: autônomos têm chance cerca de `r f1(cf(or_m, "vinculoPor conta própria"), 1)` vezes maior que empregados do setor privado, quem tem pós-graduação cerca de `r f1(cf(or_m, "escolaridadePós-graduação"), 1)` vezes maior que quem tem ensino médio, e ocupações de produção/transporte cerca de `r pct(1 - cf(or_m, "ocupacaoProdução/transporte"), 0)` menor que as profissionais. Ele acerta `r pct(gm(r50, "accuracy"), 0)` das classificações no teste (contra `r pct(p_maj, 0)` da regra ingênua), com AUC de `r f2(auc_te)`; com o limiar 0,35 encontra `r pct(gm(rnovo, "sens"), 0)` de quem trabalhou em casa.
+
+Nas próximas etapas, o grupo gostaria de: (i) incorporar os **pesos amostrais e os pesos replicados** da ATUS para obter erros-padrão que respeitem o desenho; (ii) testar modelos mais adequados a uma resposta não negativa e heterocedástica (raiz quadrada do lazer, regressão gama/Tweedie); (iii) usar seleção de variáveis e regularização (Capítulo 6) e validação cruzada em vez de uma única divisão; (iv) investigar outras interações sugeridas pela exploração (sexo x filhos no lazer; ocupação x escolaridade no trabalho em casa); e (v) trazer variáveis que faltam, como renda (para todos) e deslocamento até o trabalho.
+
+\newpage
+
+# Apêndice A - Observações com resíduo studentizado acima de 3
+
+```{r ap-outliers}
+out_tab %>% arrange(desc(rstud)) %>%
+  transmute(`Lazer (min)` = lazer_min, `Ajustado (min)` = .fitted, `Res. stud.` = rstud,
+            Dia = fim_semana, Situação = situacao, Idade = idade, Sexo = sexo, Filhos = filhos,
+            Alavancagem = .hat, Cook = cook) %>%
+  tab("Outliers do modelo linear ampliado (treino)", digits = 3)
+```
+
+# Apêndice B - Modelo linear ampliado com e sem pesos amostrais
+
+```{r ap-pesos}
+lin_tr_w <- lin_tr %>% left_join(base %>% select(TUCASEID, TUFINLWGT), by = "TUCASEID")
+m_amp_w <- lm(formula(m_amp), data = lin_tr_w, weights = TUFINLWGT)
+tibble(Termo = nomes_termos(names(coef(m_amp))), `Sem pesos` = coef(m_amp), `Com pesos (TUFINLWGT)` = coef(m_amp_w),
+       Diferença = coef(m_amp_w) - coef(m_amp)) %>%
+  tab("Coeficientes do modelo ampliado sem e com pesos (minutos)", digits = 2)
+```
+
+Os coeficientes que se mostraram relevantes (fim de semana, situação no trabalho, sexo, filhos, idade, bacharelado/pós-graduação, cônjuge) têm o mesmo sinal com e sem pesos. Só as faixas "menos que ensino médio" e "superior incompleto", que já não eram distinguíveis de zero, trocam de sinal. As maiores diferenças de tamanho estão em "Desempregado" (grupo pequeno, com pesos variáveis) e "sem cônjuge". Os erros-padrão do ajuste ponderado **não** levam em conta o desenho amostral e por isso não são mostrados.
+
+# Apêndice C - Reprodutibilidade
+
+Relatório gerado com R `r paste(R.version$major, R.version$minor, sep = ".")` a partir de `checkin3_modelos.Rmd` (renderização com `_render.R`). Os dados são lidos de `dados-brutos/` por caminho relativo. A divisão treino/teste usa `set.seed(2025)`.
